@@ -130,7 +130,8 @@ class VatNumberVerifierTest extends TestCase
 
         $this->assertSame(VatVerificationStatus::UNDETERMINED, $verifier->verify('FR40303265045', 'FR')->status);
         $this->assertSame(VatVerificationStatus::UNDETERMINED, $verifier->verify('FR40303265045', 'FR')->status);
-        $this->assertSame(2, $calls);
+        // Two verifications, each with its single retry, and nothing cached in between.
+        $this->assertSame(4, $calls);
     }
 
     public function testAServiceOutageIsReportedAsUndetermined(): void
