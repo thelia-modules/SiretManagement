@@ -118,7 +118,7 @@ class VatExistenceCheckerTest extends TestCase
     public function testCheckThrowsWhenViesReportsATransientRateLimitError(): void
     {
         $logger = $this->createMock(LoggerInterface::class);
-        $logger->expects($this->never())->method('warning');
+        $logger->expects($this->once())->method('warning');
 
         // Real response observed live under load: same {actionSucceed:false} schema as
         // INVALID_INPUT, but MS_MAX_CONCURRENT_REQ means "service busy", not "bad input".
@@ -139,7 +139,7 @@ class VatExistenceCheckerTest extends TestCase
     public function testCheckThrowsWhenViesAnswers200WithUnparsableBody(): void
     {
         $logger = $this->createMock(LoggerInterface::class);
-        $logger->expects($this->never())->method('warning');
+        $logger->expects($this->once())->method('warning');
 
         // VIES answering 200 with an empty/non-JSON body (maintenance page, proxy, WAF...)
         // must be treated as an outage, not silently read as "no VAT number found".
@@ -437,6 +437,87 @@ class VatExistenceCheckerTest extends TestCase
 
         $this->assertFalse($outcome['ok']);
         $this->assertTrue($outcome['transient']);
+    }
+
+    public function testCheckExistenceRetriesOnceAfterATimeoutAndVerifiesTheNumber(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('warning');
+
+        $checker = $this->makeChecker([], [
+            ['httpCode' => 0, 'body' => null, 'error' => true],
+            ['httpCode' => 200, 'body' => json_encode(['valid' => true, 'name' => 'SA SODIMAS']), 'error' => false],
+        ], $logger);
+
+        $outcome = $checker->checkExistence('FR40303265045');
+
+        $this->assertTrue($outcome['ok']);
+        $this->assertTrue($outcome['valid']);
+    }
+
+    public function testCheckExistenceStaysTransientAndLogsAfterTwoTimeouts(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('warning')->with(
+            $this->stringContains('after 2 attempts'),
+            $this->callback(static fn (array $context): bool => 'FR' === $context['countryCode'] && !str_contains(json_encode($context), '40303265045')),
+        );
+
+        $client = new MockHttpClient([
+            new MockResponse('', ['error' => 'Idle timeout']),
+            new MockResponse('', ['error' => 'Idle timeout']),
+            new MockResponse(json_encode(['valid' => true]), ['http_code' => 200]),
+        ]);
+        $checker = new VatExistenceChecker($logger, new IntraCommunityVatChecker(), $client);
+
+        $outcome = $checker->checkExistence('FR40303265045');
+
+        $this->assertFalse($outcome['ok']);
+        $this->assertTrue($outcome['transient']);
+        $this->assertSame(2, $client->getRequestsCount(), 'exactly one retry, never more');
+    }
+
+    public function testCheckExistenceRetriesOnceOnABusyViesAnswer(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $checker = $this->makeChecker([], [
+            ['httpCode' => 200, 'body' => json_encode(['actionSucceed' => false, 'errorWrappers' => [['error' => 'MS_MAX_CONCURRENT_REQ']]]), 'error' => false],
+            ['httpCode' => 200, 'body' => json_encode(['valid' => true]), 'error' => false],
+        ], $logger);
+
+        $this->assertTrue($checker->checkExistence('FR40303265045')['valid']);
+    }
+
+    public function testCheckExistenceDoesNotRetryAClientInputError(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $client = new MockHttpClient([
+            new MockResponse(json_encode(['actionSucceed' => false, 'errorWrappers' => [['error' => 'INVALID_INPUT']]]), ['http_code' => 200]),
+            new MockResponse(json_encode(['valid' => true]), ['http_code' => 200]),
+        ]);
+        $checker = new VatExistenceChecker($logger, new IntraCommunityVatChecker(), $client);
+
+        $outcome = $checker->checkExistence('FR40303265045');
+
+        $this->assertFalse($outcome['transient']);
+        $this->assertSame(1, $client->getRequestsCount());
+    }
+
+    public function testRequestsAllowSlowViesAnswers(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $seen = [];
+        $client = new MockHttpClient(static function (string $method, string $url, array $options) use (&$seen): MockResponse {
+            $seen[] = [$options['timeout'], $options['max_duration']];
+
+            return new MockResponse(json_encode(['valid' => true, 'vow' => ['available' => true]]), ['http_code' => 200]);
+        });
+        $checker = new VatExistenceChecker($logger, new IntraCommunityVatChecker(), $client);
+
+        $checker->checkExistence('FR40303265045');
+        $checker->checkApiAvailability();
+
+        $this->assertSame([[15.0, 20.0], [15.0, 20.0]], $seen);
     }
 
     public function testCheckExistenceReportsAnUnrecognizedCountryAsTransientWithoutAnyHttpCall(): void

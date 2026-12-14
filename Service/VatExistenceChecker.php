@@ -40,6 +40,16 @@ final readonly class VatExistenceChecker
      */
     private const NON_TRANSIENT_ERROR_CODES = ['INVALID_INPUT', 'INVALID_QUERY_CONFIG_TYPE'];
 
+    /** VIES error codes worth one more attempt: the registry or a member state is busy, not unreachable for good. */
+    private const RETRYABLE_ERROR_CODES = ['MS_MAX_CONCURRENT_REQ', 'SERVICE_UNAVAILABLE', 'MS_UNAVAILABLE', 'TIMEOUT'];
+
+    /**
+     * VIES often answers in 3 to 5 seconds and sometimes much slower: the idle timeout must leave
+     * room for that, otherwise a valid number is reported as "undetermined" and VAT is charged.
+     */
+    private const TIMEOUT_SECONDS = 15;
+    private const MAX_DURATION_SECONDS = 20;
+
     public function __construct(
         private LoggerInterface $logger,
         private IntraCommunityVatChecker $formatChecker,
@@ -280,31 +290,67 @@ final readonly class VatExistenceChecker
      */
     private function queryVies(string $countryCode, string $number): array
     {
+        $attempt = $this->attemptQuery($countryCode, $number);
+
+        if ($attempt['retryable']) {
+            $attempt = $this->attemptQuery($countryCode, $number);
+        }
+
+        $result = $attempt['result'];
+
+        if (!$result['ok'] && $result['transient']) {
+            // Country code only, as for the other warnings: no business identifier in the logs.
+            $this->logger->warning('SiretManagement: VIES could not answer after 2 attempts, VAT number left unverified', [
+                'countryCode' => $countryCode,
+                'errorCode' => $result['errorCode'],
+            ]);
+        }
+
+        return $result;
+    }
+
+    /**
+     * One call to VIES. `retryable` is true for a failure that a second call may well fix:
+     * timeout or network error, HTTP 5xx, or a VIES "busy" error code.
+     *
+     * @return array{retryable: bool, result: array{ok: bool, transient: bool, valid: bool, errorCode: ?string, name: ?string}}
+     */
+    private function attemptQuery(string $countryCode, string $number): array
+    {
         $response = $this->httpPost(self::CHECK_URL, [
             'countryCode' => $countryCode,
             'vatNumber' => $number,
         ]);
 
         if ($response['error'] || 200 !== $response['httpCode']) {
-            return ['ok' => false, 'transient' => true, 'valid' => false, 'errorCode' => null, 'name' => null];
+            return [
+                'retryable' => $response['error'] || $response['httpCode'] >= 500,
+                'result' => ['ok' => false, 'transient' => true, 'valid' => false, 'errorCode' => null, 'name' => null],
+            ];
         }
 
         $data = json_decode((string) $response['body'], true);
 
         if (!\is_array($data)) {
             // VIES answered 200 with an empty/unparsable body: a real outage, not "not found".
-            return ['ok' => false, 'transient' => true, 'valid' => false, 'errorCode' => null, 'name' => null];
+            return [
+                'retryable' => false,
+                'result' => ['ok' => false, 'transient' => true, 'valid' => false, 'errorCode' => null, 'name' => null],
+            ];
         }
 
         if (false === ($data['actionSucceed'] ?? true)) {
             $errorCode = $data['errorWrappers'][0]['error'] ?? 'unknown error';
 
             return [
-                'ok' => false,
-                'transient' => $this->isTransientError($errorCode),
-                'valid' => false,
-                'errorCode' => $errorCode,
-                'name' => null,
+                'retryable' => \in_array($errorCode, self::RETRYABLE_ERROR_CODES, true),
+                'result' => [
+                    'ok' => false,
+                    'transient' => $this->isTransientError($errorCode),
+                    'valid' => false,
+                    'errorCode' => $errorCode,
+                    'name' => null,
+                ],
             ];
         }
 
@@ -312,20 +358,26 @@ final readonly class VatExistenceChecker
 
         if (true !== ($data['valid'] ?? null) && \is_string($userError) && !\in_array($userError, ['VALID', 'INVALID'], true)) {
             return [
-                'ok' => false,
-                'transient' => $this->isTransientError($userError),
-                'valid' => false,
-                'errorCode' => $userError,
-                'name' => null,
+                'retryable' => \in_array($userError, self::RETRYABLE_ERROR_CODES, true),
+                'result' => [
+                    'ok' => false,
+                    'transient' => $this->isTransientError($userError),
+                    'valid' => false,
+                    'errorCode' => $userError,
+                    'name' => null,
+                ],
             ];
         }
 
         return [
-            'ok' => true,
-            'transient' => false,
-            'valid' => true === ($data['valid'] ?? null),
-            'errorCode' => null,
-            'name' => $this->nameOf($data['name'] ?? null),
+            'retryable' => false,
+            'result' => [
+                'ok' => true,
+                'transient' => false,
+                'valid' => true === ($data['valid'] ?? null),
+                'errorCode' => null,
+                'name' => $this->nameOf($data['name'] ?? null),
+            ],
         ];
     }
 
@@ -370,7 +422,8 @@ final readonly class VatExistenceChecker
     private function httpGet(string $url): array
     {
         return $this->request('GET', $url, [
-            'timeout' => 5,
+            'timeout' => self::TIMEOUT_SECONDS,
+            'max_duration' => self::MAX_DURATION_SECONDS,
         ]);
     }
 
@@ -381,7 +434,8 @@ final readonly class VatExistenceChecker
     {
         return $this->request('POST', $url, [
             'json' => $jsonBody,
-            'timeout' => 5,
+            'timeout' => self::TIMEOUT_SECONDS,
+            'max_duration' => self::MAX_DURATION_SECONDS,
         ]);
     }
 
