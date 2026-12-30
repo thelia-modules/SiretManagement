@@ -73,7 +73,7 @@ class SiretManagement extends BaseModule
         ];
     }
 
-    public function postActivation(ConnectionInterface $con = null): void
+    public function postActivation(?ConnectionInterface $con = null): void
     {
         try {
             SiretCustomerQuery::create()->find();
@@ -102,7 +102,7 @@ class SiretManagement extends BaseModule
      * @param ConnectionInterface|null $con
      * @return void
      */
-    public function update($currentVersion, $newVersion, ConnectionInterface $con = null): void
+    public function update($currentVersion, $newVersion, ?ConnectionInterface $con = null): void
     {
         $finder = Finder::create()
             ->name('*.sql')

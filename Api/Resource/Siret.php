@@ -116,7 +116,7 @@ class Siret implements ResourceAddonInterface
     {
         return new SiretCustomerTableMap();
     }
-    public static function extendQuery(ModelCriteria $query, Operation $operation = null, array $context = []): void
+    public static function extendQuery(ModelCriteria $query, ?Operation $operation = null, array $context = []): void
     {
         if (SiretCustomerQuery::create()->filterByCustomerId($query->get('customer.id'))->findOne() === null){
             return;
